@@ -39,8 +39,267 @@ PET_MIN_SIZE = 150
 PET_MAX_SIZE = 600
 # 预览区背景图候选：同一目录下按此顺序查找，png 优先，其次 jpg / jpeg。
 PREVIEW_BG_NAMES = ("win11_bg.png", "win11_bg.jpg", "win11_bg.jpeg")
+PET_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp")
+DEFAULT_PET_NAME = "default_pet.png"
+CONFIG_PET_KEY = "current_pet"
 DEFAULT_TEMPLATE = "到时间了，现在应该去上{课程名}课"
 DEFAULT_EXTRA_TEMPLATE = "还有 {leave_minutes} 分钟就要去上 {课程名} 课了"
+# 模板快捷插入的变量与常驻提示语。
+TEMPLATE_INSERT_BUTTONS = (
+    ("插入课程名", "{课程名}"),
+    ("插入地点", "{地点}"),
+    ("距离上课", "{class_minutes}"),
+    ("距离出门", "{leave_minutes}"),
+)
+TEMPLATE_HINT_TEXT = "支持下拉选择句式，或点击按钮插入变量。留空则使用默认文字。"
+# 已到时间语境（默认提醒模板）的预设句式。
+DEFAULT_TEMPLATE_PRESETS = (
+    "到时间了，现在应该去上 {课程名} 课",
+    "快去 {地点}，{课程名} 马上要上课了！",
+    "上课啦！快带上书本去 {地点} 上 {课程名} 课。",
+    "抓紧时间！{课程名} 课马上迟到，地点在 {地点}。",
+)
+# 提前语境（全局额外 / 课程自定义提醒）的预设句式。
+EXTRA_TEMPLATE_PRESETS = (
+    "还有 {class_minutes} 分钟就要去上 {课程名} 课了",
+    "距离出发还有 {leave_minutes} 分钟，准备好去上 {课程名} 课了",
+    "距离 {课程名} 上课还有 {class_minutes} 分钟，记得提前准备。",
+    "快收拾东西，距离出门去 {地点} 还有 {leave_minutes} 分钟！",
+)
+
+
+def insert_template_token(widget, token):
+    """在光标处插入模板变量（Entry 与 Text 都适用）。"""
+    try:
+        widget.insert("insert", token)
+        widget.focus_set()
+    except tk.TclError:
+        pass
+
+
+class InsertButtons:
+    """快捷插入按钮组与灰色提示文字共用同一行的容器。
+
+    容器固定高度，默认只显示灰色提示文字；输入框获得焦点时把提示文字
+    藏起来、在原位置浮现按钮组；失焦后再换回提示文字。两者始终占用
+    同一块空间，因此界面高度和排版完全不会变化。
+    """
+
+    def __init__(self, parent, target, hint_text=None):
+        self.target = target
+        self.keep_widgets = []
+        self._visible = False
+        self.frame = ttk.Frame(parent)
+        self.inner = ttk.Frame(self.frame)
+        for label, token in TEMPLATE_INSERT_BUTTONS:
+            button = ttk.Button(self.inner, text=label,
+                                command=lambda t=token: self._insert(t))
+            # 按下按钮的瞬间把焦点拉回输入框：按钮组不会因为失焦而消失，
+            # 插入完成后光标也仍然停在原输入框里。
+            button.bind("<ButtonPress-1>", lambda _event: self._keep_focus())
+            button.pack(side="left", padx=(0, 6))
+        self.frame.update_idletasks()
+        self.inner.update_idletasks()
+        self.height = max(30, self.inner.winfo_reqheight() + 2)
+        self.frame.configure(height=self.height)
+        self.frame.grid_propagate(False)
+        self.frame.pack_propagate(False)
+        self.hint = None
+        if hint_text:
+            self.hint = ttk.Label(self.frame, text=hint_text,
+                                  style="Hint.TLabel")
+            self.hint.place(x=0, rely=0.5, anchor="w")
+
+    def _keep_focus(self):
+        try:
+            self.target.focus_set()
+        except tk.TclError:
+            pass
+
+    def _insert(self, token):
+        insert_template_token(self.target, token)
+
+    def show(self):
+        if not self._visible:
+            if self.hint is not None:
+                self.hint.place_forget()
+            self.inner.place(x=0, y=0, relwidth=1.0)
+            self._visible = True
+
+    def hide(self):
+        if self._visible:
+            self.inner.place_forget()
+            if self.hint is not None:
+                self.hint.place(x=0, rely=0.5, anchor="w")
+            self._visible = False
+
+
+class TemplateDropdown:
+    """内嵌折线箭头的下拉模板框。
+
+    - 箭头用 Canvas 画折线，位于白色输入框内部最右侧；
+    - 弹出层是自绘的 Toplevel（不用原生 Menu，也不阻塞事件循环），
+      宽度与输入框完全一致，定位在输入框正下方；
+    - 当前模板置顶，下面是一条浅灰分割线，再下面是预设句式；
+    - 箭头 Canvas 不接收焦点，弹出层也不抢焦点，因此不会触发
+      Entry 的 <FocusOut>，下方快捷插入按钮不会乱闪。
+    """
+
+    def __init__(self, parent, variable, presets, on_select=None):
+        self.presets = tuple(presets)
+        self.on_select = on_select
+        self._open = False
+        self.popup = None
+        self.frame = tk.Frame(parent, bg="#ffffff", bd=0,
+                              highlightthickness=1,
+                              highlightbackground="#b8c0c8",
+                              highlightcolor="#2f6fd0")
+        self.entry = tk.Entry(self.frame, textvariable=variable,
+                              bd=0, relief="flat", bg="#ffffff",
+                              fg="#222222", insertbackground="#222222",
+                              highlightthickness=0)
+        self.entry.pack(side="left", fill="both", expand=True,
+                        padx=(6, 2), pady=3)
+        self.canvas = tk.Canvas(self.frame, width=22, height=18,
+                                bg="#ffffff", highlightthickness=0,
+                                bd=0, cursor="hand2")
+        self.canvas.pack(side="right", padx=(0, 4), pady=3)
+        self.canvas.bind("<Button-1>", self._on_click)
+        self._draw_arrow()
+
+    # ---------- 箭头 ----------
+    def _draw_arrow(self):
+        canvas = self.canvas
+        try:
+            canvas.delete("arrow")
+            w = max(canvas.winfo_width(), 22)
+            h = max(canvas.winfo_height(), 18)
+            cx = w / 2.0
+            cy = h / 2.0
+            if self._open:
+                # 打开时向上折线 ∧
+                points = (cx - 5, cy + 2, cx, cy - 3, cx + 5, cy + 2)
+            else:
+                # 关闭时向下折线 ∨
+                points = (cx - 5, cy - 2, cx, cy + 3, cx + 5, cy - 2)
+            canvas.create_line(*points, fill="#5f6b76", width=2,
+                               capstyle="round", joinstyle="round",
+                               tags="arrow")
+        except tk.TclError:
+            pass
+
+    def _on_click(self, _event=None):
+        self.toggle()
+        return "break"
+
+    def toggle(self):
+        if self._open and self.popup is not None:
+            self.close_menu()
+        else:
+            self.open_menu()
+
+    # ---------- 弹出层 ----------
+    def open_menu(self):
+        if self._open:
+            return
+        frame = self.frame
+        frame.update_idletasks()
+        width = max(240, frame.winfo_width())
+
+        popup = tk.Toplevel(self.entry)
+        popup.withdraw()
+        popup.overrideredirect(True)
+        popup.attributes("-topmost", True)
+        # 外框 1 px 灰边，内层纯白。
+        popup.configure(bg="#c9ced4")
+        body = tk.Frame(popup, bg="#ffffff")
+        body.pack(fill="both", expand=True, padx=1, pady=1)
+
+        def add_row(text, command=None, enabled=True):
+            row = tk.Label(body, text=text, bg="#ffffff",
+                           fg="#222222" if enabled else "#9aa0a6",
+                           anchor="w", justify="left", padx=10, pady=5,
+                           wraplength=width - 26,
+                           font=("Microsoft YaHei UI", 9))
+            row.pack(fill="x")
+            if enabled and command is not None:
+                row.configure(cursor="hand2")
+                row.bind("<Button-1>",
+                         lambda _event, c=command: c())
+                row.bind("<Enter>",
+                         lambda _event, w=row: w.configure(bg="#e9e9e9"))
+                row.bind("<Leave>",
+                         lambda _event, w=row: w.configure(bg="#ffffff"))
+            return row
+
+        # 下拉列表只保留预设句式，不再显示“当前模板”和分割线。
+        for preset in self.presets:
+            add_row(preset, lambda p=preset: self._activate(p))
+
+        popup.update_idletasks()
+        height = body.winfo_reqheight() + 2
+        x = frame.winfo_rootx()
+        y = frame.winfo_rooty() + frame.winfo_height() + 2
+        screen_h = popup.winfo_screenheight()
+        if y + height > screen_h - 8:
+            y = max(8, frame.winfo_rooty() - height - 2)
+        popup.geometry("%dx%d+%d+%d" % (width, height, x, y))
+        popup.deiconify()
+        popup.lift()
+        popup.grab_set()
+        popup.bind("<Button-1>", lambda _event: self.close_menu())
+        popup.bind("<Escape>", lambda _event: self.close_menu())
+
+        self.popup = popup
+        self._open = True
+        self._draw_arrow()
+
+    def close_menu(self):
+        popup, self.popup = self.popup, None
+        if popup is not None:
+            try:
+                popup.grab_release()
+            except tk.TclError:
+                pass
+            try:
+                popup.destroy()
+            except tk.TclError:
+                pass
+        self._open = False
+        self._draw_arrow()
+
+    def _activate(self, text):
+        self.close_menu()
+        self._apply(text)
+        # 选中预设句式后立刻自动保存，无需再点任何按钮。
+        if self.on_select is not None:
+            try:
+                self.on_select()
+            except tk.TclError:
+                pass
+
+    def _apply(self, text):
+        self.entry.delete(0, "end")
+        self.entry.insert(0, text)
+        self.entry.icursor("end")
+        self.entry.focus_set()
+        self.entry.selection_clear()
+
+
+def _apply_template_preset(combo, target):
+    text = combo.get()
+    if not text:
+        return
+    if isinstance(target, tk.Text):
+        target.delete("1.0", "end")
+        target.insert("1.0", text)
+    else:
+        target.delete(0, "end")
+        target.insert(0, text)
+    target.focus_set()
+
+
+
 TRANSPARENT_KEY = "#010203"
 HOLIDAY_URL = "https://raw.githubusercontent.com/NateScarlet/holiday-cn/master/{year}.json"
 HOLIDAY_MIRROR = "https://fastly.jsdelivr.net/gh/NateScarlet/holiday-cn@master/{year}.json"
@@ -79,21 +338,70 @@ CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 SCHEDULE_PATH = os.path.join(BASE_DIR, "schedule.json")
 
 
-def pet_path():
-    """优先使用 pet.png，其次使用随项目发布的 default_pet.png。
-
-    同时兼容开发目录与 PyInstaller 的临时资源目录。用户自己的 pet.png
-    始终优先，避免出厂默认桌宠覆盖个人素材。
-    """
+def assets_roots():
+    """资源目录候选：优先 exe / 源码目录，其次 PyInstaller 临时解压目录。"""
     roots = [app_dir()]
     mei = getattr(sys, "_MEIPASS", None)
     if mei:
         roots.append(mei)
-    for filename in ("pet.png", "default_pet.png"):
-        for root in roots:
-            candidate = os.path.join(root, "assets", filename)
-            if os.path.isfile(candidate):
-                return candidate
+    return roots
+
+
+def list_pet_images():
+    """返回 assets 目录下所有可用桌宠图片的文件名（按名称排序，去重）。"""
+    names = []
+    for root in assets_roots():
+        folder = os.path.join(root, "assets")
+        if not os.path.isdir(folder):
+            continue
+        try:
+            entries = sorted(os.listdir(folder))
+        except OSError:
+            continue
+        for name in entries:
+            if name in names:
+                continue
+            if not name.lower().endswith(PET_IMAGE_EXTS):
+                continue
+            if os.path.isfile(os.path.join(folder, name)):
+                names.append(name)
+    return names
+
+
+def pet_image_path(name):
+    """把桌宠文件名解析成绝对路径；找不到时返回 None。"""
+    if not name:
+        return None
+    for root in assets_roots():
+        candidate = os.path.join(root, "assets", name)
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def pet_path():
+    """桌宠图片加载优先级：config.json 记录 → 目录内第一张非默认图 → default_pet.png。
+
+    用户手动选过的图片记在 config.json 的 current_pet 里；没选过时使用
+    assets 目录中除 default_pet.png 外的第一张图片；都没有才回落到出厂默认图。
+    """
+    config = load_json(CONFIG_PATH, {})
+    if not isinstance(config, dict):
+        config = {}
+    names = list_pet_images()
+    chosen = str(config.get(CONFIG_PET_KEY) or "").strip()
+    if chosen:
+        resolved = pet_image_path(chosen)
+        if resolved:
+            return resolved
+    for name in names:
+        if name != DEFAULT_PET_NAME:
+            resolved = pet_image_path(name)
+            if resolved:
+                return resolved
+    if DEFAULT_PET_NAME in names:
+        return pet_image_path(DEFAULT_PET_NAME)
+    # 兜底：历史上使用过的 pet.png，即使目录扫描失败也按原路径返回。
     return os.path.join(app_dir(), "assets", "pet.png")
 
 
@@ -1952,7 +2260,7 @@ class CourseDialog(tk.Toplevel):
         row = 0
         ttk.Label(self, text="课程名").grid(row=row, column=0, sticky="w", pady=4)
         self.name_entry = ttk.Entry(self, textvariable=self.name_var, width=40)
-        self.name_entry.grid(row=row, column=1, columnspan=3, sticky="we", pady=4)
+        self.name_entry.grid(row=row, column=1, columnspan=5, sticky="we", pady=4)
 
         row += 1
         ttk.Label(self, text="星期").grid(row=row, column=0, sticky="w", pady=4)
@@ -1961,21 +2269,24 @@ class CourseDialog(tk.Toplevel):
             state="readonly", width=10,
         )
         self.weekday_box.grid(row=row, column=1, sticky="w", pady=4)
-        ttk.Label(self, text="开始时间").grid(row=row, column=2, sticky="e", padx=(18, 6))
-        self.start_entry = ttk.Entry(self, textvariable=self.start_var, width=9)
-        self.start_entry.grid(row=row, column=3, sticky="w")
 
+        # 开始时间与结束时间单独占一行，后面跟灰色注释说明。
         row += 1
-        ttk.Label(self, text="结束时间").grid(row=row, column=0, sticky="w", pady=4)
+        ttk.Label(self, text="开始时间").grid(row=row, column=0, sticky="w", pady=4)
+        self.start_entry = ttk.Entry(self, textvariable=self.start_var, width=9)
+        self.start_entry.grid(row=row, column=1, sticky="w")
+        ttk.Label(self, text="结束时间").grid(row=row, column=2, sticky="e",
+                                              padx=(18, 6))
         self.end_entry = ttk.Entry(self, textvariable=self.end_var, width=9)
-        self.end_entry.grid(row=row, column=1, sticky="w", pady=4)
-        ttk.Label(self, text="留空自动顺延两节").grid(
-            row=row, column=2, columnspan=2, sticky="w", padx=(18, 0))
+        self.end_entry.grid(row=row, column=3, sticky="w")
+        ttk.Label(self, text="留空自动顺延两节",
+                  style="Hint.TLabel").grid(row=row, column=4, columnspan=2,
+                                            sticky="w", padx=(10, 0))
 
         row += 1
         ttk.Label(self, text="手动指定节次").grid(row=row, column=0, sticky="w", pady=4)
         period_frame = ttk.Frame(self)
-        period_frame.grid(row=row, column=1, columnspan=3, sticky="w", pady=4)
+        period_frame.grid(row=row, column=1, columnspan=5, sticky="w", pady=4)
         ttk.Label(period_frame, text="从").pack(side="left")
         self.period_from_box = ttk.Combobox(
             period_frame, textvariable=self.period_from_var, values=PERIOD_LABELS,
@@ -1997,12 +2308,12 @@ class CourseDialog(tk.Toplevel):
             self, text="是否为晚自习（课表按真实起止时间拉长方块）",
             variable=self.evening_var,
         )
-        self.evening_check.grid(row=row, column=1, columnspan=3, sticky="w", pady=4)
+        self.evening_check.grid(row=row, column=1, columnspan=5, sticky="w", pady=4)
 
         row += 1
         ttk.Label(self, text="地点").grid(row=row, column=0, sticky="w", pady=4)
         ttk.Entry(self, textvariable=self.place_var, width=40).grid(
-            row=row, column=1, columnspan=3, sticky="we", pady=4)
+            row=row, column=1, columnspan=5, sticky="we", pady=4)
 
         row += 1
         ttk.Label(self, text="提前提醒").grid(row=row, column=0, sticky="w", pady=4)
@@ -2020,7 +2331,7 @@ class CourseDialog(tk.Toplevel):
 
         row += 1
         self.extra_section = ttk.Frame(self)
-        self.extra_section.grid(row=row, column=1, columnspan=3, sticky="we", pady=(0, 4))
+        self.extra_section.grid(row=row, column=1, columnspan=5, sticky="we", pady=(0, 4))
         self.extra_section.columnconfigure(1, weight=1)
         count_line = ttk.Frame(self.extra_section)
         count_line.grid(row=0, column=0, columnspan=2, sticky="w")
@@ -2050,7 +2361,7 @@ class CourseDialog(tk.Toplevel):
         row += 1
         ttk.Label(self, text="生效日期").grid(row=row, column=0, sticky="w", pady=4)
         date_frame = ttk.Frame(self)
-        date_frame.grid(row=row, column=1, columnspan=3, sticky="w", pady=4)
+        date_frame.grid(row=row, column=1, columnspan=5, sticky="w", pady=4)
         ttk.Label(date_frame, text="从").pack(side="left")
         ttk.Entry(date_frame, textvariable=self.start_date_var, width=12).pack(
             side="left", padx=(4, 10))
@@ -2058,13 +2369,13 @@ class CourseDialog(tk.Toplevel):
         ttk.Entry(date_frame, textvariable=self.end_date_var, width=12).pack(
             side="left", padx=(4, 0))
         ttk.Label(self, text="格式 YYYY-M-D；留空表示不限制，可临时修改",
-                  style="Hint.TLabel").grid(row=row + 1, column=1, columnspan=3,
+                  style="Hint.TLabel").grid(row=row + 1, column=1, columnspan=5,
                                             sticky="w")
         row += 2
 
         ttk.Label(self, text="自定义提醒").grid(row=row, column=0, sticky="nw", pady=4)
         text_frame = ttk.Frame(self)
-        text_frame.grid(row=row, column=1, columnspan=3, sticky="we", pady=4)
+        text_frame.grid(row=row, column=1, columnspan=5, sticky="we", pady=4)
         self.text_box = tk.Text(text_frame, width=40, height=3, wrap="word",
                                 font=("Microsoft YaHei UI", 9))
         self.text_box.pack(side="left", fill="both", expand=True)
@@ -2075,8 +2386,30 @@ class CourseDialog(tk.Toplevel):
         self.text_box.configure(yscrollcommand=scroll.set)
 
         row += 1
-        ttk.Label(self, text="支持 {课程名} {时间} {地点} {class_minutes} {leave_minutes}；留空则使用全局默认模板",
-                  style="Hint.TLabel").grid(row=row, column=1, columnspan=3, sticky="w")
+        preset_row = ttk.Frame(self)
+        preset_row.grid(row=row, column=1, columnspan=5, sticky="we", pady=(0, 2))
+        ttk.Label(preset_row, text="常用句式",
+                  style="Hint.TLabel").pack(side="left")
+        self.custom_preset_combo = ttk.Combobox(
+            preset_row, values=list(EXTRA_TEMPLATE_PRESETS), state="readonly")
+        self.custom_preset_combo.pack(side="left", padx=(8, 0), fill="x",
+                                      expand=True)
+        self.custom_preset_combo.bind(
+            "<<ComboboxSelected>>",
+            lambda _event: _apply_template_preset(
+                self.custom_preset_combo, self.text_box))
+
+        row += 1
+        self.custom_buttons = InsertButtons(self, self.text_box,
+                                            TEMPLATE_HINT_TEXT)
+        self.custom_buttons.frame.grid(row=row, column=1, columnspan=5,
+                                       sticky="we")
+        self.text_box.bind(
+            "<FocusIn>", lambda _event: self.custom_buttons.show(), add="+")
+        self.text_box.bind(
+            "<FocusOut>",
+            lambda _event: self.after(120, self._maybe_hide_custom_buttons),
+            add="+")
 
         row += 1
         buttons = ttk.Frame(self)
@@ -2256,6 +2589,12 @@ class CourseDialog(tk.Toplevel):
                     "advance": extra_advance,
                     "text": item["text"].get().strip(),
                 })
+            # 额外提醒必须比基础提醒更晚触发，否则提醒顺序会倒挂。
+            for extra in extras:
+                if extra["advance"] <= advance:
+                    messagebox.showerror(APP_TITLE, "额外提醒时间必须大于基础提醒时间！",
+                                         parent=self)
+                    return
 
         self.result = {
             "name": name,
@@ -2279,6 +2618,22 @@ class CourseDialog(tk.Toplevel):
     def _cancel(self):
         self.result = None
         self.destroy()
+
+    def _maybe_hide_custom_buttons(self):
+        # 点按钮本身时焦点会落在按钮组内，此时不能隐藏。
+        try:
+            focus = self.focus_get()
+        except tk.TclError:
+            focus = None
+        if focus is not None:
+            if focus is self.text_box:
+                return
+            try:
+                if str(focus).startswith(str(self.custom_buttons.frame)):
+                    return
+            except tk.TclError:
+                pass
+        self.custom_buttons.hide()
 
 
 # ---------------------------------------------------------------------------
@@ -2377,6 +2732,7 @@ class CourseReminderApp:
         self.holiday_queue = queue.Queue()
         # 启动即读取注册表，勾选状态与系统实际配置保持一致。
         self.autostart_var = tk.BooleanVar(value=autostart_enabled())
+        self._insert_groups = []
         self._pet_save_job = None
         self._pet_source_image = None
         self._pet_preview_photo = None
@@ -2400,6 +2756,7 @@ class CourseReminderApp:
         self.root.minsize(940, 820)
         self._build_style()
         self._build_ui()
+        self.root.bind("<Button-1>", self._on_background_click, add="+")
         self._load_all()
         self._refresh_courses()
         self._refresh_makeup()
@@ -2424,7 +2781,9 @@ class CourseReminderApp:
         self.root.update_idletasks()
         screen_w = self.root.winfo_screenwidth()
         screen_h = self.root.winfo_screenheight()
-        width = max(1040, self.root.winfo_reqwidth() + 40)
+        # 固定一个与旧版一致的宽底，避免模板输入框变小后把整个窗口挤窄、
+        # 课表列被裁掉；同时仍随内容需求增长，并在小屏幕上自动收敛。
+        width = max(1560, self.root.winfo_reqwidth() + 40)
         height = max(850, self.root.winfo_reqheight() + 120)
         width = max(940, min(width, screen_w - 80))
         height = max(820, min(height, screen_h - 100))
@@ -2515,6 +2874,7 @@ class CourseReminderApp:
             ("advance", "提前(分)", 66, "center"),
             ("date_range", "起止日期", 150, "center"),
             ("text", "自定义提醒", 200, "w"),
+            ("extras", "额外提醒", 150, "center"),
         )
         self._course_columns = columns
         self.tree = ttk.Treeview(
@@ -2564,23 +2924,45 @@ class CourseReminderApp:
 
         ttk.Label(settings, text="默认提醒模板").grid(row=1, column=0, sticky="w")
         self.template_var = tk.StringVar()
-        ttk.Entry(settings, textvariable=self.template_var).grid(
-            row=1, column=1, columnspan=2, sticky="we", padx=(10, 6), pady=3)
-        ttk.Button(settings, text="保存", command=self.save_template).grid(
-            row=1, column=3, sticky="e", pady=3)
-        ttk.Label(settings, text="支持 {课程名} {时间} {地点} {class_minutes}；课程自定义提醒优先",
-                  style="Hint.TLabel").grid(row=2, column=1, columnspan=3,
-                                            sticky="w", padx=(10, 0))
+        self.template_dropdown = TemplateDropdown(
+            settings, self.template_var, DEFAULT_TEMPLATE_PRESETS,
+            on_select=lambda: self.save_template(silent=True))
+        self.template_dropdown.frame.grid(
+            row=1, column=1, columnspan=3, sticky="we",
+            padx=(10, 6), pady=3)
+        self.template_entry = self.template_dropdown.entry
+        # 失焦即保存：点界面任何其他地方都会触发，真正做到无感。
+        self.template_entry.bind(
+            "<FocusOut>", lambda _event: self.save_template(silent=True),
+            add="+")
+        self.template_buttons = InsertButtons(
+            settings, self.template_entry, TEMPLATE_HINT_TEXT)
+        self.template_buttons.keep_widgets.append(
+            self.template_dropdown.canvas)
+        self.template_buttons.frame.grid(
+            row=2, column=1, columnspan=3, sticky="we", padx=(10, 0))
+        self._bind_insert_focus(self.template_entry, self.template_buttons)
 
         ttk.Label(settings, text="全局额外提醒模板").grid(row=3, column=0, sticky="w")
         self.extra_template_var = tk.StringVar()
-        ttk.Entry(settings, textvariable=self.extra_template_var).grid(
-            row=3, column=1, columnspan=2, sticky="we", padx=(10, 6), pady=3)
-        ttk.Button(settings, text="保存", command=self.save_extra_template).grid(
-            row=3, column=3, sticky="e", pady=3)
-        ttk.Label(settings, text="支持 {leave_minutes} {class_minutes} {课程名}；额外提醒自定义文字优先",
-                  style="Hint.TLabel").grid(row=4, column=1, columnspan=3,
-                                            sticky="w", padx=(10, 0))
+        self.extra_template_dropdown = TemplateDropdown(
+            settings, self.extra_template_var, EXTRA_TEMPLATE_PRESETS,
+            on_select=lambda: self.save_extra_template(silent=True))
+        self.extra_template_dropdown.frame.grid(
+            row=3, column=1, columnspan=3, sticky="we",
+            padx=(10, 6), pady=3)
+        self.extra_template_entry = self.extra_template_dropdown.entry
+        self.extra_template_entry.bind(
+            "<FocusOut>",
+            lambda _event: self.save_extra_template(silent=True), add="+")
+        self.extra_template_buttons = InsertButtons(
+            settings, self.extra_template_entry, TEMPLATE_HINT_TEXT)
+        self.extra_template_buttons.keep_widgets.append(
+            self.extra_template_dropdown.canvas)
+        self.extra_template_buttons.frame.grid(
+            row=4, column=1, columnspan=3, sticky="we", padx=(10, 0))
+        self._bind_insert_focus(self.extra_template_entry,
+                                self.extra_template_buttons)
 
         ttk.Label(settings, text="点右上角 X 只是隐藏到后台，提醒继续运行",
                   style="Hint.TLabel").grid(row=5, column=1, columnspan=2,
@@ -2625,6 +3007,11 @@ class CourseReminderApp:
         self._preview_bg_name = None
         self._preview_bg_frame = None
         self._preview_bg_draw_rect = None
+        # 切页时没点【确定】的临时选择作废，恢复到“无黑框、无按钮”的默认状态。
+        if getattr(self, "_pet_pending", None) is not None:
+            self._pet_pending = None
+            self._highlight_pet_thumb(None)
+            self._hide_pet_confirm()
         self._redraw_pet_preview()
 
     def _on_course_wheel(self, event):
@@ -2633,6 +3020,70 @@ class CourseReminderApp:
         if delta:
             self.tree.yview_scroll(delta, "units")
         return "break"
+
+    # --------------------------- 模板快捷按钮 ---------------------------
+
+    def _bind_insert_focus(self, widget, buttons):
+        """只有输入框获得焦点时才显示它的快捷按钮组。"""
+        self._insert_groups.append(buttons)
+        buttons.hide()
+        widget.bind("<FocusIn>",
+                    lambda _event, b=buttons: self._show_insert_group(b),
+                    add="+")
+        widget.bind("<FocusOut>",
+                    lambda _event, b=buttons: self.root.after(
+                        120, lambda: self._maybe_hide_insert_group(b)),
+                    add="+")
+
+    def _show_insert_group(self, buttons):
+        for other in self._insert_groups:
+            if other is not buttons:
+                other.hide()
+        buttons.show()
+
+    def _on_background_click(self, event):
+        """点击输入框以外的任何区域时，强制让输入框失焦。
+
+        输入框自身的点击会被排除（否则会抢掉用户刚点中的输入框焦点），
+        下拉箭头属于输入框的一部分，同样不处理。
+        """
+        widget = event.widget
+        editable = (tk.Entry, tk.Text, tk.Spinbox,
+                    ttk.Entry, ttk.Combobox, ttk.Spinbox)
+        if isinstance(widget, editable):
+            return
+        for dropdown in (self.template_dropdown, self.extra_template_dropdown):
+            if widget is dropdown.canvas:
+                return
+            try:
+                if str(widget).startswith(str(dropdown.frame)):
+                    return
+            except tk.TclError:
+                pass
+        try:
+            self.root.focus_set()
+        except tk.TclError:
+            pass
+
+    def _maybe_hide_insert_group(self, buttons):
+        # 焦点落在按钮组内（例如正在点“插入课程名”）时不能隐藏，
+        # 否则按钮会在命令执行前消失；焦点回到输入框同样保持显示。
+        try:
+            focus = self.root.focus_get()
+        except tk.TclError:
+            focus = None
+        if focus is not None:
+            if focus is buttons.target:
+                return
+            for widget in getattr(buttons, "keep_widgets", ()):
+                if focus is widget:
+                    return
+            try:
+                if str(focus).startswith(str(buttons.frame)):
+                    return
+            except tk.TclError:
+                pass
+        buttons.hide()
 
     # ------------------------------ 桌宠设置 ------------------------------
 
@@ -2737,10 +3188,124 @@ class CourseReminderApp:
                   text="出厂默认：%d px，右下角 %d px 边距" % (DEFAULT_SIZE, DEFAULT_X),
                   style="Hint.TLabel").pack(side="right")
 
+        picker_box = ttk.LabelFrame(parent, text="桌宠选择", padding=10)
+        picker_box.pack(fill="x", pady=(10, 0))
+        picker_row = ttk.Frame(picker_box)
+        picker_row.pack(fill="x")
+        self._pet_thumb_frame = ttk.Frame(picker_row)
+        self._pet_thumb_frame.pack(side="left", fill="x", expand=True)
+        # 【确定】只在用户点了“另一张图”后才出现，默认完全隐藏。
+        self.pet_confirm_button = ttk.Button(picker_row, text="确定",
+                                             command=self._apply_pet_choice)
+        self._pet_pending = None
+        self._build_pet_thumbnails()
+        ttk.Label(picker_box, text="点击缩略图选中，点【确定】后写入 config.json",
+                  style="Hint.TLabel").pack(anchor="w", pady=(6, 0))
+
         ttk.Label(parent,
                   text="提示：提醒弹出时按住桌宠即可拖动，松手后位置自动记忆。",
                   style="Hint.TLabel").pack(anchor="w", pady=(10, 0))
         self._redraw_pet_preview()
+
+    def _build_pet_thumbnails(self):
+        """把 assets 里所有桌宠图片做成无文件名的缩略图供选择。"""
+        for child in self._pet_thumb_frame.winfo_children():
+            child.destroy()
+        self._pet_thumb_refs = []
+        self._pet_thumb_labels = {}
+        self._pet_thumb_holders = {}
+        self._pet_thumb_bg = ttk.Style(self.root).lookup(
+            "TFrame", "background") or "#f0f0f0"
+        self.pet_images = list_pet_images()
+        if not PIL_AVAILABLE:
+            ttk.Label(self._pet_thumb_frame, text="缺少 Pillow，无法预览图片",
+                      style="Hint.TLabel").pack(anchor="w")
+            return
+        if not self.pet_images:
+            ttk.Label(self._pet_thumb_frame, text="assets 目录下没有图片",
+                      style="Hint.TLabel").pack(anchor="w")
+            return
+        current = os.path.basename(pet_path() or "")
+        if current not in self.pet_images:
+            current = self.pet_images[0]
+        self._pet_choice_var = tk.StringVar(value=current)
+        self._pet_pending = None
+        for name in self.pet_images:
+            path = pet_image_path(name)
+            photo = self._pet_thumbnail(path, 84)
+            if photo is None:
+                continue
+            # 外层 Frame 预留固定 2px 内边距：选中时只把它的底色改成黑色，
+            # 图片本身尺寸与位置完全不变，绝不会跳动。
+            holder = tk.Frame(self._pet_thumb_frame, bg=self._pet_thumb_bg,
+                              padx=2, pady=2)
+            holder.pack(side="left", padx=(0, 10))
+            label = tk.Label(holder, image=photo, bd=0, bg=self._pet_thumb_bg,
+                             cursor="hand2")
+            label.image = photo
+            label.pack()
+            label.bind("<Button-1>",
+                       lambda _event, n=name: self._select_pet_thumb(n))
+            self._pet_thumb_refs.append(photo)
+            self._pet_thumb_labels[name] = label
+            self._pet_thumb_holders[name] = holder
+        self._highlight_pet_thumb(None)
+
+    def _pet_thumbnail(self, path, edge):
+        if not path:
+            return None
+        try:
+            with Image.open(path) as raw:
+                image = raw.convert("RGBA")
+            image.thumbnail((edge, edge),
+                            getattr(Image, "Resampling", Image).LANCZOS)
+            return ImageTk.PhotoImage(image, master=self.root)
+        except Exception:
+            return None
+
+    def _select_pet_thumb(self, name):
+        """点击缩略图：只有点了“非当前生效”的图片才进入待确认状态。"""
+        current = os.path.basename(pet_path() or "")
+        if name == current:
+            # 点当前生效图：回到默认状态，不显示黑框和【确定】。
+            self._pet_pending = None
+            self._highlight_pet_thumb(None)
+            self._hide_pet_confirm()
+            return
+        self._pet_pending = name
+        if getattr(self, "_pet_choice_var", None) is not None:
+            self._pet_choice_var.set(name)
+        self._highlight_pet_thumb(name)
+        if not self.pet_confirm_button.winfo_ismapped():
+            self.pet_confirm_button.pack(side="right", padx=(10, 0))
+
+    def _hide_pet_confirm(self):
+        button = getattr(self, "pet_confirm_button", None)
+        if button is not None and button.winfo_ismapped():
+            button.pack_forget()
+
+    def _highlight_pet_thumb(self, name):
+        bg = getattr(self, "_pet_thumb_bg", "#f0f0f0")
+        for key, holder in getattr(self, "_pet_thumb_holders", {}).items():
+            if name is not None and key == name:
+                holder.configure(bg="#000000")
+            else:
+                holder.configure(bg=bg)
+
+    def _apply_pet_choice(self):
+        name = getattr(self, "_pet_pending", None)
+        if name not in getattr(self, "pet_images", []):
+            return
+        self.config[CONFIG_PET_KEY] = name
+        self._save_config_now()
+        # 换图后让预览重新读取，不要沿用内存里的旧图片。
+        self._pet_source_image = None
+        self._redraw_pet_preview()
+        # 保存生效后立刻回到默认状态：隐藏黑框与【确定】。
+        self._pet_pending = None
+        self._highlight_pet_thumb(None)
+        self._hide_pet_confirm()
+        self._set_status("桌宠已切换为 %s" % name)
 
     def _preview_font(self, size, bold=False):
         """预览用的测量字体：按实际字号缓存，避免每次重绘都新建 Tk 字体。"""
@@ -3121,17 +3686,39 @@ class CourseReminderApp:
                            anchor="e", fill="#000000", font=date_font,
                            tags="taskbar_clock")
 
+    def _pet_tab_active(self):
+        notebook = getattr(self, "notebook", None)
+        if notebook is None:
+            return True
+        try:
+            return notebook.index("current") == 1
+        except tk.TclError:
+            return True
+
     def _tick_clock(self):
-        """每分钟刷新一次预览里的时间。"""
+        """每 1 秒刷新一次预览里的时间，保证与系统时间同步。"""
         self._clock_job = None
         try:
             if not self.root.winfo_exists():
                 return
         except tk.TclError:
             return
-        self._redraw_pet_preview()
+        canvas = getattr(self, "pet_preview", None)
+        if canvas is not None and self._pet_tab_active():
+            try:
+                if canvas.winfo_exists():
+                    width = canvas.winfo_width()
+                    height = canvas.winfo_height()
+                    if width <= 1:
+                        width = int(canvas.cget("width"))
+                    if height <= 1:
+                        height = int(canvas.cget("height"))
+                    self._draw_taskbar_clock(canvas, max(1, width),
+                                             max(1, height))
+            except tk.TclError:
+                pass
         if self._clock_job is None:
-            self._clock_job = self.root.after(60000, self._tick_clock)
+            self._clock_job = self.root.after(1000, self._tick_clock)
 
     def _redraw_pet_preview(self):
         canvas = getattr(self, "pet_preview", None)
@@ -3165,8 +3752,14 @@ class CourseReminderApp:
                                     fill="#e3ebf5", outline="#c3cfdd")
         # 背景图铺好后，先在右下角盖掉旧时间并绘制当前系统时间。
         self._draw_taskbar_clock(canvas, width, height)
-        if self._clock_job is None:
-            self._clock_job = self.root.after(60000, self._tick_clock)
+        # 每次重绘都重置计时器，避免切换页面/拖动滑块时定时器叠加。
+        if self._clock_job is not None:
+            try:
+                self.root.after_cancel(self._clock_job)
+            except tk.TclError:
+                pass
+            self._clock_job = None
+        self._clock_job = self.root.after(1000, self._tick_clock)
 
         layout = self._preview_real_layout(size)
         margin_x, margin_y = self.pet_margins()
@@ -3425,10 +4018,20 @@ class CourseReminderApp:
 
     def _course_row_values(self, course):
         text = course.get("text", "").replace("\n", " ")
+        # 额外提醒列显示“比基础提醒早多少分钟出门”，而非绝对提前量。
+        extra_text = ""
         if course.get("extra_enabled"):
-            extra_note = " +%d次额外" % len(course.get("extras", []))
-        else:
-            extra_note = ""
+            base_advance = int(course.get("advance", 0) or 0)
+            gaps = []
+            for extra in course.get("extras", []):
+                try:
+                    gap = int(extra.get("advance", 0)) - base_advance
+                except (TypeError, ValueError):
+                    continue
+                if gap > 0:
+                    gaps.append(gap)
+            if gaps:
+                extra_text = "早于出门 " + "、".join("%d分" % g for g in gaps)
         return (
             course["name"],
             WEEKDAY_NAMES[course["weekday"] - 1],
@@ -3437,7 +4040,8 @@ class CourseReminderApp:
             course.get("place", ""),
             course.get("advance", 0),
             course_date_text(course),
-            text + extra_note,
+            text,
+            extra_text,
         )
 
     def _refresh_courses(self):
@@ -3495,7 +4099,12 @@ class CourseReminderApp:
         if not isinstance(raw, dict):
             return None
         widths = {}
-        for key, _label, _width, _anchor in self._course_columns:
+        for key, _label, default_width, _anchor in self._course_columns:
+            if key not in raw:
+                # 旧配置里没有新列（如“额外提醒”）时只给新列默认宽度，
+                # 其它列仍沿用用户拖拽保存的宽度。
+                widths[key] = default_width
+                continue
             try:
                 value = int(raw[key])
             except (KeyError, TypeError, ValueError):
@@ -3713,31 +4322,39 @@ class CourseReminderApp:
             self.term_end_var.set(format_date(end))
             self._set_status("学期日期已保存")
 
-    def save_template(self):
+    def save_template(self, silent=False):
+        """保存默认提醒模板。silent=True 用于失焦/选句式时的无感自动保存。"""
         template = self.template_var.get().strip()
         if not template:
-            messagebox.showerror(APP_TITLE, "默认提醒模板不能为空", parent=self.root)
-            return
+            # 自动保存时用户可能正处于全删重输的中间状态，保持旧值即可。
+            return False
         self.config["default_template"] = template
         try:
             save_json(CONFIG_PATH, self.config)
         except OSError as exc:
-            messagebox.showerror(APP_TITLE, "保存 config.json 失败：%s" % exc)
-            return
-        self._set_status("默认提醒模板已保存")
+            if not silent:
+                messagebox.showerror(APP_TITLE, "保存 config.json 失败：%s" % exc,
+                                     parent=self.root)
+            return False
+        if not silent:
+            self._set_status("默认提醒模板已保存")
+        return True
 
-    def save_extra_template(self):
+    def save_extra_template(self, silent=False):
+        """保存全局额外提醒模板，silent 语义同 save_template。"""
         template = self.extra_template_var.get().strip()
         if not template:
-            messagebox.showerror(APP_TITLE, "全局额外提醒模板不能为空", parent=self.root)
-            return
+            return False
         self.config["extra_template"] = template
         try:
             save_json(CONFIG_PATH, self.config)
         except OSError as exc:
-            messagebox.showerror(APP_TITLE, "保存 config.json 失败：%s" % exc)
-            return
-        self._set_status("全局额外提醒模板已保存")
+            if not silent:
+                messagebox.showerror(APP_TITLE, "保存 config.json 失败：%s" % exc)
+            return False
+        if not silent:
+            self._set_status("全局额外提醒模板已保存")
+        return True
 
     # ------------------------------ 补班映射 ------------------------------
 
@@ -4073,6 +4690,9 @@ class CourseReminderApp:
         """点右上角 X：隐藏主窗口，任务栏不留图标，定时器继续跑以准时提醒。"""
         if self._quitting or self.hidden:
             return
+        # 隐藏前把模板的未失焦修改一并落盘，避免直接关窗口丢内容。
+        self.save_template(silent=True)
+        self.save_extra_template(silent=True)
         # 隐藏前确保提醒已启动，否则后台常驻形同虚设。
         if not self.reminding:
             try:
@@ -4096,6 +4716,8 @@ class CourseReminderApp:
         if self._quitting:
             return
         self._quitting = True
+        self.save_template(silent=True)
+        self.save_extra_template(silent=True)
         self.reminding = False
         for job in (self.reminder_job, self._wake_job):
             if job:
